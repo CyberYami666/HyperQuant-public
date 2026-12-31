@@ -1,0 +1,6 @@
+{
+  "name": "HyperQuant Lab",
+  "description": "Hyperliquid 协议机制深度调研、实时资金费率与期现套利扫描、多策略量化回测实验室及可运行做市/套利 Bot 代码生成器。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
