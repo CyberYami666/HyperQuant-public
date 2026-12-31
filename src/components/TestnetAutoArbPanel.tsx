@@ -15,6 +15,8 @@ interface AutoArbStatusResponse {
   cycleCount: number;
   executedCount: number;
   consecutiveErrors: number;
+  inCooldown?: boolean;
+  cooldownUntil?: number | null;
   stopReason: string | null;
   config: AutoArbConfig;
   lastDecision: { action: string; coin: string | null; reason: string } | null;
@@ -31,6 +33,28 @@ interface AutoArbStatusResponse {
   logs: AutoArbLogEntry[];
   message?: string;
   error?: string;
+}
+
+interface AutoArbPublicSummary {
+  ok: boolean;
+  autoManaged: boolean;
+  network: HyperliquidNetwork;
+  running: boolean;
+  cycleInFlight: boolean;
+  mode: AutoArbMode;
+  intervalSec: number;
+  leverage: number;
+  startedAt: number | null;
+  lastCycleAt: number | null;
+  nextCycleAt: number | null;
+  cycleCount: number;
+  executedCount: number;
+  consecutiveErrors: number;
+  maxConsecutiveErrors: number;
+  inCooldown: boolean;
+  cooldownUntil: number | null;
+  lastDecisionAction: string | null;
+  lastDecisionCoin: string | null;
 }
 
 interface TestnetAutoArbPanelProps {
@@ -101,6 +125,7 @@ export function TestnetAutoArbPanel({
   const [maxErrors, setMaxErrors] = useState('3');
 
   const [status, setStatus] = useState<AutoArbStatusResponse | null>(null);
+  const [publicSummary, setPublicSummary] = useState<AutoArbPublicSummary | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -181,18 +206,43 @@ export function TestnetAutoArbPanel({
   useEffect(() => {
     if (!tradingToken.trim()) {
       setStatus(null);
-      return;
+      let active = true;
+      const pollSummary = async () => {
+        try {
+          const res = await fetch('/api/hyperliquid/testnet-arb/auto/summary', {
+            cache: 'no-store',
+          });
+          if (!res.ok || !active) return;
+          const data = (await res.json()) as AutoArbPublicSummary;
+          if (!active || !data.ok) return;
+          setPublicSummary(data);
+          if (data.running) {
+            setMode(data.mode);
+            setIntervalSec(String(data.intervalSec));
+            setLeverage(String(data.leverage));
+          }
+        } catch {
+          // Non-blocking poll
+        }
+      };
+      void pollSummary();
+      const timer = window.setInterval(() => void pollSummary(), 5_000);
+      return () => {
+        active = false;
+        window.clearInterval(timer);
+      };
     }
+    setPublicSummary(null);
     void fetchStatus();
   }, [fetchStatus, tradingToken]);
 
   useEffect(() => {
     setActionError(null);
     setActionNotice(null);
-    if (!status?.running) {
+    if (!status?.running && !publicSummary?.running) {
       setMinDayVolumeUsd(network === 'mainnet' ? '50000' : '20000');
     }
-  }, [network, status?.running]);
+  }, [network, status?.running, publicSummary?.running]);
 
   useEffect(() => {
     if (!status?.running || !tradingToken.trim()) return;
@@ -362,18 +412,40 @@ export function TestnetAutoArbPanel({
     void executeSingleTick();
   };
 
-  const isRunning = Boolean(status?.running);
-  const runningNetLabel = status?.network === 'mainnet' ? 'Mainnet' : 'Testnet';
-  const crossNetworkActive = Boolean(status?.network && status.network !== network && (isRunning || status.cycleCount > 0));
+  const isUnlocked = Boolean(tradingToken.trim());
+  const effectiveRunning = Boolean(status?.running ?? publicSummary?.running);
+  const effectiveNetwork = status?.network ?? publicSummary?.network ?? network;
+  const effectiveIntervalSec = status?.config.intervalSec ?? publicSummary?.intervalSec ?? Number(intervalSec);
+  const effectiveInCooldown = Boolean(status?.inCooldown ?? publicSummary?.inCooldown);
+  const effectiveCooldownUntil = status?.cooldownUntil ?? publicSummary?.cooldownUntil ?? null;
+  const effectiveCycleCount = status?.cycleCount ?? publicSummary?.cycleCount ?? 0;
+  const effectiveExecutedCount = status?.executedCount ?? publicSummary?.executedCount ?? 0;
+  const effectiveLastCycleAt = status?.lastCycleAt ?? publicSummary?.lastCycleAt ?? null;
+  const effectiveNextCycleAt = status?.nextCycleAt ?? publicSummary?.nextCycleAt ?? null;
+  const effectiveConsecutiveErrors = status?.consecutiveErrors ?? publicSummary?.consecutiveErrors ?? 0;
+  const effectiveMaxErrors = status?.config.maxConsecutiveErrors ?? publicSummary?.maxConsecutiveErrors ?? Number(maxErrors);
+  const effectiveCycleInFlight = Boolean(status?.cycleInFlight ?? publicSummary?.cycleInFlight);
+  const isRunning = effectiveRunning;
+  const runningNetLabel = effectiveNetwork === 'mainnet' ? 'Mainnet' : 'Testnet';
+  const crossNetworkActive = Boolean(
+    (status?.network ?? publicSummary?.network) &&
+      effectiveNetwork !== network &&
+      (isRunning || effectiveCycleCount > 0),
+  );
+  const cooldownRemainSec = effectiveCooldownUntil
+    ? Math.max(1, Math.ceil((effectiveCooldownUntil - Date.now()) / 1000))
+    : null;
 
   return (
     <div
       data-testid="testnet-auto-arb-panel"
       className={`p-4 rounded-xl border space-y-3.5 ${
         isRunning
-          ? status?.network === 'mainnet'
+          ? effectiveNetwork === 'mainnet'
             ? 'bg-amber-50/50 border-amber-300/90'
-            : 'bg-teal-50/40 border-teal-300/90'
+            : effectiveInCooldown
+              ? 'bg-amber-50/40 border-amber-200'
+              : 'bg-teal-50/40 border-teal-300/90'
           : 'bg-slate-50/90 border-slate-200'
       }`}
     >
@@ -389,7 +461,7 @@ export function TestnetAutoArbPanel({
               data-testid="auto-arb-status-badge"
               className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium rounded-full border ${
                 isRunning
-                  ? status?.network === 'mainnet'
+                  ? effectiveNetwork === 'mainnet' || effectiveInCooldown
                     ? 'bg-amber-100 text-amber-900 border-amber-300'
                     : 'bg-teal-100/80 text-teal-800 border-teal-300'
                   : 'bg-white text-slate-600 border-slate-200'
@@ -398,7 +470,7 @@ export function TestnetAutoArbPanel({
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
                   isRunning
-                    ? status?.network === 'mainnet'
+                    ? effectiveNetwork === 'mainnet' || effectiveInCooldown
                       ? 'bg-amber-600 animate-pulse'
                       : 'bg-teal-600 animate-pulse'
                     : 'bg-slate-400'
@@ -406,13 +478,15 @@ export function TestnetAutoArbPanel({
               />
               <span>
                 {isRunning
-                  ? `运行中 (${runningNetLabel}) · 每 ${status?.config.intervalSec ?? intervalSec}s`
+                  ? effectiveInCooldown && cooldownRemainSec !== null
+                    ? `自动冷却中 (${runningNetLabel}) · ${cooldownRemainSec}s 后恢复`
+                    : `全自动运行中 (${runningNetLabel}) · 每 ${effectiveIntervalSec}s`
                   : '待机中'}
               </span>
             </span>
           </div>
           <p className="text-[11px] text-slate-600 leading-relaxed">
-            由服务端定时扫描 {netLabel} 永续盘口与资金费率，优先管理现有库存挂 ALO 止盈，空仓时自动向首推高净点差标的挂双边 Post-Only 报价；内置总敞口上限与连续异常熔断。
+            由服务端全自动托管（Testnet 启动即自动运行，异常时自动冷却并恢复），无需打开页面或人工触发；优先管理现有库存挂 ALO 止盈，空仓时自动向高净点差标的挂双边 Post-Only 报价。
           </p>
         </div>
 
@@ -442,7 +516,7 @@ export function TestnetAutoArbPanel({
               <button
                 type="button"
                 data-testid="auto-arb-tick-btn"
-                disabled={isBusy || mainnetBlocked || !tradingToken.trim()}
+                disabled={isBusy || mainnetBlocked || !isUnlocked}
                 onClick={handleRunSingleTick}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
               >
@@ -450,6 +524,11 @@ export function TestnetAutoArbPanel({
                 <span>单次立即巡检</span>
               </button>
             </>
+          ) : !isUnlocked ? (
+            <span className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-teal-800 bg-white border border-teal-200 rounded-lg whitespace-nowrap">
+              <RefreshCw className={`w-3.5 h-3.5 text-teal-600 ${effectiveCycleInFlight ? 'animate-spin' : ''}`} />
+              <span>后台全自动托管中</span>
+            </span>
           ) : (
             <>
               <button
@@ -465,7 +544,7 @@ export function TestnetAutoArbPanel({
               <button
                 type="button"
                 data-testid="auto-arb-stop-cancel-btn"
-                disabled={isBusy || (status?.network === 'mainnet' && !effectiveMainnetAllowed)}
+                disabled={isBusy || (effectiveNetwork === 'mainnet' && !effectiveMainnetAllowed)}
                 onClick={handleStopWithCancel}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
               >
@@ -478,12 +557,18 @@ export function TestnetAutoArbPanel({
                 onClick={() => void fetchStatus()}
                 className="p-2 text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${status?.cycleInFlight ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${effectiveCycleInFlight ? 'animate-spin' : ''}`} />
               </button>
             </>
           )}
         </div>
       </div>
+
+      {isRunning && !isUnlocked && (
+        <div className="p-2.5 bg-teal-50/70 border border-teal-200 rounded-lg text-[11px] text-teal-900">
+          服务端已在后台全自动运行 <strong>{runningNetLabel}</strong> 套利（无需人工点击启动或保持页面打开）。如需暂停、撤单或修改参数，请在顶部输入 TRADING_API_TOKEN 解锁控制权限。
+        </div>
+      )}
 
       {crossNetworkActive && (
         <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950">
@@ -679,42 +764,49 @@ export function TestnetAutoArbPanel({
       )}
 
       {/* Live Engine Telemetry & Recent Execution Log */}
-      {status && (status.cycleCount > 0 || status.logs.length > 0 || status.running) && (
+      {(status || publicSummary) && (effectiveCycleCount > 0 || (status?.logs.length ?? 0) > 0 || isRunning) && (
         <div className="space-y-2.5 pt-2 border-t border-slate-200/70">
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs font-mono tabular-nums">
             <div className="p-2.5 bg-white border border-slate-200 rounded-lg">
               <span className="block text-[11px] font-sans text-slate-500">已巡检 / 自动下单</span>
               <span className="font-semibold text-slate-900">
-                {status.cycleCount} 轮 / {status.executedCount} 次
+                {effectiveCycleCount} 轮 / {effectiveExecutedCount} 次
               </span>
             </div>
             <div className="p-2.5 bg-white border border-slate-200 rounded-lg">
               <span className="block text-[11px] font-sans text-slate-500">最近巡检 / 下次巡检</span>
               <span className="font-semibold text-slate-900">
-                {formatTime(status.lastCycleAt)} / {formatTime(status.nextCycleAt)}
+                {formatTime(effectiveLastCycleAt)} / {formatTime(effectiveNextCycleAt)}
               </span>
             </div>
             <div className="p-2.5 bg-white border border-slate-200 rounded-lg">
-              <span className="block text-[11px] font-sans text-slate-500">{runningNetLabel} 可用保证金</span>
+              <span className="block text-[11px] font-sans text-slate-500">
+                {status?.balances ? `${runningNetLabel} 可用保证金` : '当前最新动作'}
+              </span>
               <span className="font-semibold text-slate-900">
-                {status.balances
+                {status?.balances
                   ? `$${(status.balances.effectiveMarginCollateralUsd ?? status.balances.perpAccountValueUsd).toFixed(2)}`
-                  : '—'}
+                  : publicSummary?.lastDecisionCoin
+                    ? `${publicSummary.lastDecisionCoin} · ${publicSummary.lastDecisionAction ?? '运行中'}`
+                    : isRunning
+                      ? '自动巡检中'
+                      : '—'}
               </span>
             </div>
             <div className="p-2.5 bg-white border border-slate-200 rounded-lg">
-              <span className="block text-[11px] font-sans text-slate-500">连续异常熔断计数</span>
+              <span className="block text-[11px] font-sans text-slate-500">异常 / 自动冷却</span>
               <span
                 className={`font-semibold ${
-                  status.consecutiveErrors > 0 ? 'text-amber-700' : 'text-teal-700'
+                  effectiveConsecutiveErrors > 0 ? 'text-amber-700' : 'text-teal-700'
                 }`}
               >
-                {status.consecutiveErrors} / {status.config.maxConsecutiveErrors}
+                {effectiveConsecutiveErrors} / {effectiveMaxErrors}
+                {effectiveInCooldown ? '（冷却中）' : ''}
               </span>
             </div>
           </div>
 
-          {status.lastDecision && (
+          {status?.lastDecision && (
             <div
               data-testid="auto-arb-last-decision"
               className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-700 flex flex-wrap items-center gap-2"
@@ -729,7 +821,7 @@ export function TestnetAutoArbPanel({
             </div>
           )}
 
-          {status.logs.length > 0 && (
+          {status && status.logs.length > 0 && (
             <div
               data-testid="auto-arb-log-list"
               className="bg-white border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-52 overflow-y-auto"

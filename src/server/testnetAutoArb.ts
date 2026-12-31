@@ -77,6 +77,22 @@ export type AutoArbDecision =
 export const DYNAMIC_MARGIN_BUDGET_RATIO = 0.55;
 export const MAX_CONCURRENT_FLAT_QUOTES = 3;
 
+/**
+ * Computes exponential self-healing cooldown (60s -> 120s -> 240s -> 300s cap)
+ * so transient upstream errors pause briefly and recover automatically instead of
+ * permanently stopping the autonomous engine.
+ */
+export function computeAutoArbCooldownMs(
+  consecutiveErrors: number,
+  maxConsecutiveErrors: number,
+): number {
+  const threshold = Math.max(1, Math.floor(maxConsecutiveErrors));
+  if (consecutiveErrors < threshold) return 0;
+  const excessBatches = Math.max(0, Math.floor(consecutiveErrors - threshold));
+  const raw = 60_000 * Math.pow(2, Math.min(excessBatches, 3));
+  return Math.min(300_000, raw);
+}
+
 export const DEFAULT_AUTO_ARB_CONFIG: AutoArbConfig = {
   mode: 'auto_alo_harvest',
   intervalSec: 25,

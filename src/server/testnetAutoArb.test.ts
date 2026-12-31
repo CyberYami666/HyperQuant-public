@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_AUTO_ARB_CONFIG,
   appendAutoArbLog,
+  computeAutoArbCooldownMs,
   computeDynamicExposureCapUsd,
   computeEffectiveExposureUsd,
   hasProtectiveExitOrder,
@@ -623,6 +624,16 @@ test('selectAutoArbAction quotes up to 3 flat qualifying coins concurrently with
     assert.deepEqual(maintainAllThree.preserveFlatCoins, ['NEAR', 'LIT']);
     assert.match(maintainAllThree.reason, /共 3 组空仓双边 ALO 挂单排队/);
   }
+});
+
+test('computeAutoArbCooldownMs applies bounded exponential backoff starting at threshold', () => {
+  assert.equal(computeAutoArbCooldownMs(0, 3), 0);
+  assert.equal(computeAutoArbCooldownMs(2, 3), 0);
+  assert.equal(computeAutoArbCooldownMs(3, 3), 60_000);
+  assert.equal(computeAutoArbCooldownMs(4, 3), 120_000);
+  assert.equal(computeAutoArbCooldownMs(5, 3), 240_000);
+  assert.equal(computeAutoArbCooldownMs(6, 3), 300_000);
+  assert.equal(computeAutoArbCooldownMs(20, 3), 300_000);
 });
 
 

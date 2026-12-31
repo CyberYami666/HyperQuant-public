@@ -70,6 +70,7 @@ import {
 import {
   DEFAULT_AUTO_ARB_CONFIG,
   appendAutoArbLog,
+  computeAutoArbCooldownMs,
   sanitizeAutoArbConfig,
   selectAutoArbAction,
   selectStaleFlatOrdersToCancel,
@@ -78,7 +79,7 @@ import {
   type AutoArbLogEntry,
 } from './src/server/testnetAutoArb';
 import {
-  loadTestnetAutoArbState,
+  loadTestnetAutoArbBootPolicy,
   saveTestnetAutoArbState,
 } from './src/server/autoArbStateStore';
 import {
@@ -3062,6 +3063,7 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
     cycleCount: number;
     executedCount: number;
     consecutiveErrors: number;
+    cooldownUntil: number | null;
     stopReason: string | null;
     config: AutoArbConfig;
     lastDecision: { action: string; coin: string | null; reason: string } | null;
@@ -3086,6 +3088,7 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
     cycleCount: 0,
     executedCount: 0,
     consecutiveErrors: 0,
+    cooldownUntil: null,
     stopReason: null,
     config: { ...DEFAULT_AUTO_ARB_CONFIG },
     lastDecision: null,
@@ -3093,7 +3096,35 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
     logs: [],
   };
 
+  function buildAutoArbPublicSummary() {
+    const now = Date.now();
+    const inCooldown = Boolean(autoArbRunner.cooldownUntil && now < autoArbRunner.cooldownUntil);
+    return {
+      ok: true,
+      autoManaged: true,
+      network: autoArbRunner.network,
+      running: autoArbRunner.running,
+      cycleInFlight: autoArbRunner.cycleInFlight,
+      mode: autoArbRunner.config.mode,
+      intervalSec: autoArbRunner.config.intervalSec,
+      leverage: autoArbRunner.config.leverage,
+      startedAt: autoArbRunner.startedAt,
+      lastCycleAt: autoArbRunner.lastCycleAt,
+      nextCycleAt: inCooldown ? autoArbRunner.cooldownUntil : autoArbRunner.nextCycleAt,
+      cycleCount: autoArbRunner.cycleCount,
+      executedCount: autoArbRunner.executedCount,
+      consecutiveErrors: autoArbRunner.consecutiveErrors,
+      maxConsecutiveErrors: autoArbRunner.config.maxConsecutiveErrors,
+      inCooldown,
+      cooldownUntil: inCooldown ? autoArbRunner.cooldownUntil : null,
+      lastDecisionAction: autoArbRunner.lastDecision?.action ?? null,
+      lastDecisionCoin: autoArbRunner.lastDecision?.coin ?? null,
+    };
+  }
+
   function buildAutoArbStatusPayload() {
+    const now = Date.now();
+    const inCooldown = Boolean(autoArbRunner.cooldownUntil && now < autoArbRunner.cooldownUntil);
     return {
       ok: true,
       network: autoArbRunner.network,
@@ -3102,10 +3133,12 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
       cycleInFlight: autoArbRunner.cycleInFlight,
       startedAt: autoArbRunner.startedAt,
       lastCycleAt: autoArbRunner.lastCycleAt,
-      nextCycleAt: autoArbRunner.nextCycleAt,
+      nextCycleAt: inCooldown ? autoArbRunner.cooldownUntil : autoArbRunner.nextCycleAt,
       cycleCount: autoArbRunner.cycleCount,
       executedCount: autoArbRunner.executedCount,
       consecutiveErrors: autoArbRunner.consecutiveErrors,
+      inCooldown,
+      cooldownUntil: inCooldown ? autoArbRunner.cooldownUntil : null,
       stopReason: autoArbRunner.stopReason,
       config: autoArbRunner.config,
       lastDecision: autoArbRunner.lastDecision,
@@ -3118,8 +3151,11 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
     };
   }
 
-  function stopAutoArbLoop(reason: string, options: { persistStop?: boolean } = {}) {
-    const { persistStop = true } = options;
+  function stopAutoArbLoop(
+    reason: string,
+    options: { persistStop?: boolean; manuallyStopped?: boolean } = {},
+  ) {
+    const { persistStop = true, manuallyStopped = false } = options;
     autoArbRunner.epoch += 1;
     if (autoArbRunner.timer) {
       clearInterval(autoArbRunner.timer);
@@ -3128,12 +3164,14 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
     const wasRunning = autoArbRunner.running;
     autoArbRunner.running = false;
     autoArbRunner.nextCycleAt = null;
+    autoArbRunner.cooldownUntil = null;
     autoArbRunner.stopReason = reason;
     if (enableAutoResume && persistStop) {
       saveTestnetAutoArbState({
         running: false,
         network: autoArbRunner.network,
         config: autoArbRunner.config,
+        ...(manuallyStopped ? { manuallyStopped: true } : {}),
       });
     }
     if (wasRunning) {
@@ -3167,6 +3205,7 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
     autoArbRunner.running = true;
     autoArbRunner.startedAt = Date.now();
     autoArbRunner.consecutiveErrors = 0;
+    autoArbRunner.cooldownUntil = null;
     autoArbRunner.stopReason = null;
     autoArbRunner.nextCycleAt = Date.now() + nextConfig.intervalSec * 1000;
     if (enableAutoResume) {
@@ -3174,6 +3213,7 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
         running: true,
         network,
         config: nextConfig,
+        manuallyStopped: false,
       });
     }
     autoArbRunner.logs = appendAutoArbLog(autoArbRunner.logs, {
@@ -3199,6 +3239,21 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
   });
 
   async function runAutoArbCycle(trigger: 'timer' | 'start' | 'manual'): Promise<void> {
+    if (trigger === 'timer' && autoArbRunner.cooldownUntil) {
+      if (Date.now() < autoArbRunner.cooldownUntil) {
+        return;
+      }
+      // Cooldown elapsed — resume automatically without manual trigger!
+      autoArbRunner.cooldownUntil = null;
+      autoArbRunner.logs = appendAutoArbLog(autoArbRunner.logs, {
+        id: `auto-recover-${Date.now()}`,
+        timestamp: Date.now(),
+        cycle: autoArbRunner.cycleCount,
+        action: 'lifecycle',
+        coin: null,
+        summary: '临时冷却已结束，自动引擎已自动恢复巡检。',
+      });
+    }
     if (autoArbRunner.cycleInFlight || tradingActionInFlight) {
       autoArbRunner.logs = appendAutoArbLog(autoArbRunner.logs, {
         id: `auto-busy-${Date.now()}`,
@@ -3744,6 +3799,7 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
         balances: finalState.balances,
       };
       autoArbRunner.consecutiveErrors = 0;
+      autoArbRunner.cooldownUntil = null;
       autoArbRunner.lastCycleAt = Date.now();
       autoArbRunner.nextCycleAt = autoArbRunner.running
         ? autoArbRunner.lastCycleAt + cfg.intervalSec * 1000
@@ -3795,16 +3851,32 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
         coin: null,
         summary: `第 #${cycleNo} 轮执行异常（连续 ${autoArbRunner.consecutiveErrors}/${cfg.maxConsecutiveErrors} 次）：${errMsg}`,
       });
-      if (autoArbRunner.consecutiveErrors >= cfg.maxConsecutiveErrors) {
-        const stopMsg = `连续 ${autoArbRunner.consecutiveErrors} 次异常触发熔断，自动扫描套利已安全停止。最后异常：${errMsg}`;
-        stopAutoArbLoop(stopMsg);
-        void notificationService.send({
-          category: 'risk',
-          level: 'critical',
-          network: runNetwork,
-          title: '自动套利引擎触发风控熔断',
-          message: stopMsg,
+      const cooldownMs = computeAutoArbCooldownMs(
+        autoArbRunner.consecutiveErrors,
+        cfg.maxConsecutiveErrors,
+      );
+      if (cooldownMs > 0) {
+        const cooldownSec = Math.round(cooldownMs / 1000);
+        autoArbRunner.cooldownUntil = Date.now() + cooldownMs;
+        autoArbRunner.nextCycleAt = autoArbRunner.cooldownUntil;
+        const coolMsg = `连续 ${autoArbRunner.consecutiveErrors} 次异常，进入 ${cooldownSec}s 自动冷却，随后自动恢复巡检（无需人工重启）。最后异常：${errMsg}`;
+        autoArbRunner.logs = appendAutoArbLog(autoArbRunner.logs, {
+          id: `auto-cooldown-${cycleNo}-${Date.now()}`,
+          timestamp: Date.now(),
+          cycle: cycleNo,
+          action: 'lifecycle',
+          coin: null,
+          summary: coolMsg,
         });
+        if (autoArbRunner.consecutiveErrors === cfg.maxConsecutiveErrors) {
+          void notificationService.send({
+            category: 'risk',
+            level: 'warn',
+            network: runNetwork,
+            title: '自动套利引擎进入临时冷却（将自动恢复）',
+            message: coolMsg,
+          });
+        }
       }
     } finally {
       autoArbRunner.cycleInFlight = false;
@@ -3816,6 +3888,12 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
     autoArbRunner.activeCyclePromise = cycleWork;
     await cycleWork;
   }
+
+  // Non-sensitive public summary so the UI shows live autonomous status without requiring token unlock.
+  app.get('/api/hyperliquid/testnet-arb/auto/summary', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(buildAutoArbPublicSummary());
+  });
 
   app.get('/api/hyperliquid/testnet-arb/auto/status', requireTradingAuth, (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -3850,17 +3928,17 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
   });
 
   if (enableAutoResume) {
-    const persisted = loadTestnetAutoArbState();
+    const bootPolicy = loadTestnetAutoArbBootPolicy();
     const mainAddress = normalizeEthAddress(process.env.HL_MAIN_ADDRESS);
     const agentKey = normalizePrivateKeyHex(process.env.HL_AGENT_PRIVATE_KEY);
     if (
-      persisted &&
-      persisted.running &&
-      persisted.network === 'testnet' &&
+      bootPolicy.shouldStart &&
       mainAddress &&
-      (persisted.config.mode === 'scan_only' || agentKey)
+      (bootPolicy.config.mode === 'scan_only' || agentKey)
     ) {
-      startAutoArbLoop('testnet', persisted.config, '服务重启自动恢复');
+      const label =
+        bootPolicy.reason === 'resume' ? '服务重启自动恢复' : '服务启动全自动托管';
+      startAutoArbLoop('testnet', bootPolicy.config, label);
     }
   }
 
@@ -3872,6 +3950,7 @@ export async function createApp(options: { enableAutoResume?: boolean } = {}): P
       cancelOpenOrders
         ? `用户手动停止并撤销全部 ${networkLabel(runNetwork)} 挂单。`
         : `用户手动停止 ${networkLabel(runNetwork)} 自动扫描套利引擎。`,
+      { manuallyStopped: true },
     );
 
     let canceledCount = 0;

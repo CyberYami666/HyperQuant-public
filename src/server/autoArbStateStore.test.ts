@@ -4,7 +4,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_AUTO_ARB_CONFIG } from './testnetAutoArb';
-import { loadTestnetAutoArbState, saveTestnetAutoArbState } from './autoArbStateStore';
+import {
+  loadTestnetAutoArbBootPolicy,
+  loadTestnetAutoArbState,
+  saveTestnetAutoArbState,
+} from './autoArbStateStore';
 
 test('autoArbStateStore persists and restores Testnet running state across restarts', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-arb-state-'));
@@ -62,6 +66,49 @@ test('autoArbStateStore refuses to persist Mainnet as auto-resumable (fail-close
       filePath,
     );
     assert.equal(loadTestnetAutoArbState(filePath), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('loadTestnetAutoArbBootPolicy auto-starts on fresh boot, resumes saved Testnet state, and respects explicit manual stop', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-arb-boot-'));
+  const filePath = path.join(tmpDir, 'state.json');
+  try {
+    // Missing state file -> autonomous Testnet default start
+    const fresh = loadTestnetAutoArbBootPolicy(filePath);
+    assert.equal(fresh.shouldStart, true);
+    assert.equal(fresh.reason, 'autonomous_default');
+
+    // Saved running Testnet state -> resume with persisted config
+    saveTestnetAutoArbState(
+      {
+        running: true,
+        network: 'testnet',
+        config: { ...DEFAULT_AUTO_ARB_CONFIG, intervalSec: 30, notionalUsd: 150 },
+        manuallyStopped: false,
+      },
+      filePath,
+    );
+    const resumed = loadTestnetAutoArbBootPolicy(filePath);
+    assert.equal(resumed.shouldStart, true);
+    assert.equal(resumed.reason, 'resume');
+    assert.equal(resumed.config.intervalSec, 30);
+    assert.equal(resumed.config.notionalUsd, 150);
+
+    // Explicit manual stop -> stay stopped across restarts
+    saveTestnetAutoArbState(
+      {
+        running: false,
+        network: 'testnet',
+        config: DEFAULT_AUTO_ARB_CONFIG,
+        manuallyStopped: true,
+      },
+      filePath,
+    );
+    const stopped = loadTestnetAutoArbBootPolicy(filePath);
+    assert.equal(stopped.shouldStart, false);
+    assert.equal(stopped.reason, 'manual_stop');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
